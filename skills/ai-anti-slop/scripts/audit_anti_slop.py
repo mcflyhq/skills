@@ -1,25 +1,14 @@
 #!/usr/bin/env python3
 """
-Anti-Slop UI Auditor (SwiftUI/AppKit + Web HTML/CSS/TSX/JSX)
+Anti-Slop UI Auditor (SwiftUI/AppKit + Web CSS/HTML/TSX/JSX)
 
-Audits UI source trees against 14 visual craft rules:
-  1. No Inter
-  2. No Instrument Serif
-  3. No Geist
-  4. No monospace fonts (allows proportional .monospacedDigit() / tabular-nums)
-  5. No em-dashes (U+2014) in UI strings
-  6. No pills (Capsule, Pill, rounded-full, pill classes)
-  7. No decorative borders (.strokeBorder, .border, CSS border, Tailwind border-*)
-  8. No animations (withAnimation, .animation, .transition, TimelineView, @keyframes, CSS transition)
-  9. No complex decorative line art (non-brand Canvas, custom non-chart Shapes, multi-path SVGs)
- 10. No micro text below UI components (<12pt / <12px or footnote/caption2 styles)
- 11. Only Regular and Bold font weights
- 12. At most 4 type scales
- 13. At most 2 chromatic colors + 3 neutral shades (5 non-exempt hex colors by default)
- 14. No dividers (Divider, 1px separators, <hr>, border-t/border-b dividers)
-
-Configure per-project exceptions (brand logo modules, allowed palette/scales, chart shapes)
-via CLI flags or a `.antislop.json` file.
+Supports two profiles:
+  - balanced (default): Strips Inter/Instrument Serif/Geist, monospace UI fonts,
+    em-dashes, Capsule/pill soup, flashy gradient/glow borders, decorative
+    animations, >2 font weights, >4 type scales, sub-12pt micro text, and >5 UI
+    chrome colors while preserving glassmorphism, structural 1px hairlines,
+    column dividers, quiet card/input borders, brand assets, and data charts.
+  - strict-flat: Also forbids all borders, all dividers, and non-brand Canvas/SVGs.
 """
 
 from __future__ import annotations
@@ -36,7 +25,8 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 DEFAULT_ALLOWED_SWIFT_SIZES = {"12", "14", "20", "32"}
 DEFAULT_MAX_SIZE_COUNT = 4
-DEFAULT_MAX_HEX_COUNT = 5  # 3 neutral shades + 2 chromatic colors
+DEFAULT_MAX_HEX_COUNT = 5
+DEFAULT_MAX_CHROMATIC_COLORS = 2
 
 DEFAULT_CHART_SHAPES = {
     "TimeSeriesShape",
@@ -71,6 +61,8 @@ RULES_ORDER = [
     "max_4_type_scales",
     "max_2_colors_3_shades",
     "no_dividers",
+    "no_filler_copy",
+    "no_low_contrast_text",
 ]
 
 
@@ -79,6 +71,69 @@ def normalize_hex(raw: str) -> str:
     if len(hx) == 3:
         return "".join(ch * 2 for ch in hx)
     return hx
+
+
+def is_neutral_shade_hex(hx: str) -> bool:
+    """Return True for achromatic grays and dark obsidian neutral elevation hexes."""
+    core = hx[:6] if len(hx) >= 6 else hx
+    if len(core) != 6:
+        return False
+    try:
+        r = int(core[0:2], 16)
+        g = int(core[2:4], 16)
+        b = int(core[4:6], 16)
+    except ValueError:
+        return False
+    return (max(r, g, b) - min(r, g, b) <= 16) or (r <= 36 and g <= 36 and b <= 36)
+
+
+def _record_hex_match(
+    hx: str,
+    loc: str,
+    *,
+    profile: str,
+    allowed_hex: Optional[Set[str]],
+    observed_hex: collections.Counter[str],
+    observed_chromatic_hex: collections.Counter[str],
+    hex_occurrences: Dict[str, List[str]],
+    chromatic_hex_occurrences: Dict[str, List[str]],
+    findings: Dict[str, List[str]],
+) -> None:
+    observed_hex[hx] += 1
+    hex_occurrences[hx].append(f"{loc}: hex #{hx}")
+    is_neutral = is_neutral_shade_hex(hx)
+    if not is_neutral:
+        observed_chromatic_hex[hx] += 1
+        chromatic_hex_occurrences[hx].append(f"{loc}: chromatic hex #{hx}")
+    if allowed_hex is not None and hx not in allowed_hex:
+        if profile != "balanced" or not is_neutral:
+            findings["max_2_colors_3_shades"].append(f"{loc}: non-canonical hex #{hx}")
+
+
+def _apply_hex_budget(
+    *,
+    profile: str,
+    allowed_hex: Optional[Set[str]],
+    max_hex_count: int,
+    observed_hex: collections.Counter[str],
+    observed_chromatic_hex: collections.Counter[str],
+    hex_occurrences: Dict[str, List[str]],
+    chromatic_hex_occurrences: Dict[str, List[str]],
+    findings: Dict[str, List[str]],
+) -> None:
+    if allowed_hex is not None:
+        return
+    if profile == "balanced":
+        if len(observed_chromatic_hex) > DEFAULT_MAX_CHROMATIC_COLORS:
+            kept = {hx for hx, _ in observed_chromatic_hex.most_common(DEFAULT_MAX_CHROMATIC_COLORS)}
+            for hx, locs in chromatic_hex_occurrences.items():
+                if hx not in kept:
+                    findings["max_2_colors_3_shades"].extend(locs)
+    elif len(observed_hex) > max_hex_count:
+        kept = {hx for hx, _ in observed_hex.most_common(max_hex_count)}
+        for hx, locs in hex_occurrences.items():
+            if hx not in kept:
+                findings["max_2_colors_3_shades"].extend(locs)
 
 
 def normalize_size(raw: str) -> str:
@@ -208,11 +263,13 @@ def strip_web_comments(lines: List[str]) -> List[Tuple[int, str]]:
 def audit_swift_files(
     root: Path,
     *,
+    profile: str = "balanced",
     ui_dirs: Tuple[str, ...],
     allowed_sizes: Optional[Set[str]],
     allowed_hex: Optional[Set[str]],
     brand_files: Set[str],
     brand_color_scopes: Dict[str, List[str]],
+    chart_files: Set[str],
     chart_shapes: Set[str],
     max_size_count: int = DEFAULT_MAX_SIZE_COUNT,
     max_hex_count: int = DEFAULT_MAX_HEX_COUNT,
@@ -221,8 +278,10 @@ def audit_swift_files(
     findings: Dict[str, List[str]] = collections.defaultdict(list)
     observed_sizes: collections.Counter[str] = collections.Counter()
     observed_hex: collections.Counter[str] = collections.Counter()
+    observed_chromatic_hex: collections.Counter[str] = collections.Counter()
     size_occurrences: Dict[str, List[str]] = collections.defaultdict(list)
     hex_occurrences: Dict[str, List[str]] = collections.defaultdict(list)
+    chromatic_hex_occurrences: Dict[str, List[str]] = collections.defaultdict(list)
 
     all_swift = sorted(
         p for p in root.rglob("*.swift")
@@ -261,11 +320,12 @@ def audit_swift_files(
     re_instrument = re.compile(r"Instrument\s*Serif|InstrumentSerif", re.I)
     re_geist = re.compile(r"\bGeist\b", re.I)
     re_monospace = re.compile(
-        r"design:\s*\.monospaced\b|\.monospaced\s*\(|monospacedSystemFont|SFMono|Menlo|Courier|\bisMonospaced\b"
+        r"design:\s*\.monospaced\b|\.monospaced\s*\(|monospacedSystemFont|SFMono|Menlo|Courier"
     )
     re_em_dash = re.compile(r'"[^"\n]*\u2014[^"\n]*"')
-    re_pills = re.compile(r"\bCapsule\s*\(|\bPill\s*\(|\bPill\.Style\b|TagPill")
-    re_borders = re.compile(r"\.strokeBorder\(|\.border\(|glassBorder|ctaGradientBorder")
+    re_pills = re.compile(r"\bCapsule\s*\(")
+    re_strict_borders = re.compile(r"\.strokeBorder\(|\.border\(|glassBorder|ctaGradientBorder")
+    re_flashy_borders = re.compile(r"\.ctaGradientBorder\s*\(")
     re_stroke_generic = re.compile(r"\.stroke\(")
     re_animations = re.compile(
         r"\bwithAnimation\b|\.animation\s*\(|\.transition\s*\(|\.contentTransition\s*\(|\bTimelineView\s*\(|\.repeatForever\b"
@@ -279,7 +339,7 @@ def audit_swift_files(
         r"(?:\.system\([^)]*size:\s*([0-9]+(?:\.[0-9]+)?)|\.custom\([^)]*size:\s*([0-9]+(?:\.[0-9]+)?)|\.inter\([^)]*size:\s*([0-9]+(?:\.[0-9]+)?)|systemFont\(ofSize:\s*([0-9]+(?:\.[0-9]+)?))"
     )
     re_sys_text_style = re.compile(
-        r"\.font\(\s*\.(largeTitle|title|title2|title3|headline|subheadline|body|callout|footnote|caption|caption2)\b"
+        r"\.font\(\s*(?:Font)?\.(largeTitle|title|title2|title3|headline|subheadline|body|callout|footnote|caption|caption2)\b"
     )
     re_hex = re.compile(r'(?:Color|NSColor)\(\s*hex:\s*"#?([0-9A-Fa-f]{3,8})"\s*\)')
     re_rgb = re.compile(r"(?:Color|NSColor)\(\s*(?:srgbRed|red)\s*:")
@@ -292,6 +352,13 @@ def audit_swift_files(
     re_micro_text_prop = re.compile(
         r"(?:Text\([^)]+\)\.font\([^\n]*(?:size:\s*(?:[0-9]|10|11)(?:\.[0-9]+)?\b|\.caption2|\.footnote))"
     )
+    re_filler_copy = re.compile(
+        r'"[^"\n]*(?:Hover to inspect|Hover any |Click to inspect|Click the icon to customize|Tap to inspect)[^"\n]*"',
+        re.I,
+    )
+    re_low_contrast_swift = re.compile(
+        r"\.foreground(?:Style|Color)\(\s*(?:Color\.)?white\.opacity\(\s*(0?\.\d+)\s*\)"
+    )
 
     stroke_chart_tokens = {"TimeSeries", "Sparkline"} | chart_shapes
 
@@ -299,6 +366,7 @@ def audit_swift_files(
         rel = str(path.relative_to(root)).replace("\\", "/")
         is_preview_line = False
         is_brand_asset_file = matches_any_glob(rel, brand_files)
+        is_chart_file = matches_any_glob(rel, chart_files)
         scoped_markers = matching_scope_markers(rel, brand_color_scopes)
         brand_scope_depth: Optional[int] = None
 
@@ -335,25 +403,38 @@ def audit_swift_files(
                 findings["no_geist"].append(f"{loc}: {s[:110]}")
             if re_monospace.search(s):
                 findings["no_monospace"].append(f"{loc}: {s[:110]}")
-            if re_em_dash.search(s):
+            if re_em_dash.search(s) and '["- ",' not in s and '"• "' not in s:
                 findings["no_em_dash"].append(f"{loc}: {s[:110]}")
             if re_pills.search(s):
                 findings["no_pills"].append(f"{loc}: {s[:110]}")
-            if re_borders.search(s):
-                findings["no_borders"].append(f"{loc}: {s[:110]}")
-            if (
-                re_stroke_generic.search(s)
-                and not any(tok in s for tok in stroke_chart_tokens)
-                and not (is_brand_asset_file and "ctx.stroke(" in s)
-            ):
-                findings["no_borders"].append(f"{loc}: {s[:110]}")
+
+            if profile == "strict-flat":
+                if re_strict_borders.search(s):
+                    findings["no_borders"].append(f"{loc}: {s[:110]}")
+                if (
+                    re_stroke_generic.search(s)
+                    and not any(tok in s for tok in stroke_chart_tokens)
+                    and not is_chart_file
+                    and not (is_brand_asset_file and "ctx.stroke(" in s)
+                ):
+                    findings["no_borders"].append(f"{loc}: {s[:110]}")
+                if re_divider.search(s):
+                    findings["no_dividers"].append(f"{loc}: {s[:110]}")
+            else:
+                if re_flashy_borders.search(s):
+                    findings["no_borders"].append(f"{loc}: {s[:110]}")
+
             if re_animations.search(s):
                 findings["no_animations"].append(f"{loc}: {s[:110]}")
-            if re_canvas.search(s) and not is_brand_asset_file:
-                findings["no_complex_line_art"].append(f"{loc}: Canvas block")
-            m_shape = re_shape.search(s)
-            if m_shape and m_shape.group(1) not in chart_shapes and not is_brand_asset_file:
-                findings["no_complex_line_art"].append(f"{loc}: Shape {m_shape.group(1)}")
+
+            allow_canvas = is_brand_asset_file or is_chart_file
+            if profile == "strict-flat":
+                if re_canvas.search(s) and not allow_canvas:
+                    findings["no_complex_line_art"].append(f"{loc}: Canvas block")
+                m_shape = re_shape.search(s)
+                if m_shape and m_shape.group(1) not in chart_shapes and not allow_canvas:
+                    findings["no_complex_line_art"].append(f"{loc}: Shape {m_shape.group(1)}")
+
             if re_weights.search(s):
                 findings["only_regular_bold"].append(f"{loc}: {s[:110]}")
 
@@ -379,37 +460,51 @@ def audit_swift_files(
 
             if re_micro_text_prop.search(s):
                 findings["no_micro_text"].append(f"{loc}: {s[:110]}")
+            if re_filler_copy.search(s):
+                findings["no_filler_copy"].append(f"{loc}: {s[:110]}")
+            for m_op in re_low_contrast_swift.finditer(s):
+                try:
+                    if float(m_op.group(1)) < 0.45:
+                        findings["no_low_contrast_text"].append(f"{loc}: low-contrast foreground opacity {m_op.group(1)}")
+                except ValueError:
+                    pass
 
             if not allow_brand_colors:
                 for m in re_hex.finditer(s):
-                    hx = normalize_hex(m.group(1))
-                    observed_hex[hx] += 1
-                    hex_occurrences[hx].append(f"{loc}: hex #{hx}")
-                    if allowed_hex is not None and hx not in allowed_hex:
-                        findings["max_2_colors_3_shades"].append(f"{loc}: non-canonical hex #{hx}")
+                    _record_hex_match(
+                        normalize_hex(m.group(1)),
+                        loc,
+                        profile=profile,
+                        allowed_hex=allowed_hex,
+                        observed_hex=observed_hex,
+                        observed_chromatic_hex=observed_chromatic_hex,
+                        hex_occurrences=hex_occurrences,
+                        chromatic_hex_occurrences=chromatic_hex_occurrences,
+                        findings=findings,
+                    )
 
                 if re_rgb.search(s):
                     findings["max_2_colors_3_shades"].append(f"{loc}: raw RGB color")
                 if re_named_color.search(s):
                     findings["max_2_colors_3_shades"].append(f"{loc}: named SwiftUI color {s[:90]}")
 
-            if re_divider.search(s):
-                findings["no_dividers"].append(f"{loc}: {s[:110]}")
-
-    # Enforce cardinality when explicit allowlists are omitted.
     if allowed_sizes is None and len(observed_sizes) > max_size_count:
         kept_sizes = {sz for sz, _ in observed_sizes.most_common(max_size_count)}
         for sz, locs in size_occurrences.items():
             if sz not in kept_sizes:
                 findings["max_4_type_scales"].extend(locs)
 
-    if allowed_hex is None and len(observed_hex) > max_hex_count:
-        kept_hex = {hx for hx, _ in observed_hex.most_common(max_hex_count)}
-        for hx, locs in hex_occurrences.items():
-            if hx not in kept_hex:
-                findings["max_2_colors_3_shades"].extend(locs)
+    _apply_hex_budget(
+        profile=profile,
+        allowed_hex=allowed_hex,
+        max_hex_count=max_hex_count,
+        observed_hex=observed_hex,
+        observed_chromatic_hex=observed_chromatic_hex,
+        hex_occurrences=hex_occurrences,
+        chromatic_hex_occurrences=chromatic_hex_occurrences,
+        findings=findings,
+    )
 
-    # Scan non-UI Swift files for user-facing em-dashes in strings.
     if scope == "ui":
         for p in all_swift:
             rel = str(p.relative_to(root)).replace("\\", "/")
@@ -423,6 +518,7 @@ def audit_swift_files(
 
     meta = {
         "files_scanned": len(files),
+        "profile": profile,
         "ui_scope_fallback": ui_scope_fallback,
         "observed_font_sizes": dict(observed_sizes.most_common()),
         "observed_hex_colors": dict(observed_hex.most_common()),
@@ -433,17 +529,22 @@ def audit_swift_files(
 def audit_web_files(
     root: Path,
     *,
+    profile: str = "balanced",
     allowed_sizes: Optional[Set[str]],
     allowed_hex: Optional[Set[str]],
     brand_files: Set[str],
+    chart_files: Optional[Set[str]] = None,
     max_size_count: int = DEFAULT_MAX_SIZE_COUNT,
     max_hex_count: int = DEFAULT_MAX_HEX_COUNT,
 ) -> Tuple[Dict[str, List[str]], Dict[str, object]]:
+    chart_files = chart_files or set()
     findings: Dict[str, List[str]] = collections.defaultdict(list)
     observed_sizes: collections.Counter[str] = collections.Counter()
     observed_hex: collections.Counter[str] = collections.Counter()
+    observed_chromatic_hex: collections.Counter[str] = collections.Counter()
     size_occurrences: Dict[str, List[str]] = collections.defaultdict(list)
     hex_occurrences: Dict[str, List[str]] = collections.defaultdict(list)
+    chromatic_hex_occurrences: Dict[str, List[str]] = collections.defaultdict(list)
 
     exts = ("*.html", "*.css", "*.scss", "*.tsx", "*.jsx", "*.ts", "*.js")
     files_set: Set[Path] = set()
@@ -465,22 +566,31 @@ def audit_web_files(
         ),
         "no_em_dash": re.compile(r"\u2014|&mdash;"),
         "no_pills": re.compile(r'rounded-full|border-radius:\s*999\d*px|class(?:Name)?="[^"]*\bpill\b'),
-        "no_borders": re.compile(
-            r"(?:^|[;\s{])border(?:-(?:top|right|bottom|left|inline|block|color|width|style))?\s*:\s*(?!none\b|0(?:px)?\b|transparent\b)"
-            r"|\bborder(?:-(?:t|r|b|l|x|y))?-(?:white|black|slate|zinc|gray|neutral|stone|red|emerald|green|blue|\d+|\[)"
-            r"|(?<![-\w])border(?=\s|[\"'])"
-        ),
         "no_animations": re.compile(
             r"@keyframes|\banimation(?:-name)?\s*:|\btransition(?:-property)?\s*:|\bmotion\.|\banimate-(?:pulse|bounce|spin|ping)\b"
-        ),
-        "no_dividers": re.compile(
-            r'<hr\b|\bdivider\b|border-(?:b|t)(?:-(?!0\b)\w+|(?=\s|["\']))'
         ),
         "only_regular_bold": re.compile(
             r"font-weight:\s*(?:100|200|300|500|600|800|900|light|medium|semibold)\b"
             r"|\bfont-(?:thin|extralight|light|medium|semibold|extrabold|black)\b"
         ),
+        "no_filler_copy": re.compile(
+            r"\b(?:Hover to inspect|Hover any |Click to inspect|Click the icon to customize|Tap to inspect)\b",
+            re.I,
+        ),
     }
+
+    re_low_contrast_css = re.compile(r"\bcolor\s*:\s*rgba\(\s*255\s*,\s*255\s*,\s*255\s*,\s*(0?\.\d+)\s*\)", re.I)
+    re_low_contrast_tw = re.compile(r"\btext-white/([0-9]{1,3})\b")
+
+    re_strict_web_borders = re.compile(
+        r"(?:^|[;\s{])border(?:-(?:top|right|bottom|left|inline|block|color|width|style))?\s*:\s*(?!none\b|0(?:px)?\b|transparent\b)"
+        r"|\bborder(?:-(?:t|r|b|l|x|y))?-(?:white|black|slate|zinc|gray|neutral|stone|red|emerald|green|blue|\d+|\[)"
+        r"|(?<![-\w])border(?=\s|[\"'])"
+    )
+    re_strict_web_dividers = re.compile(
+        r'<hr\b|\bdivider\b|border-(?:b|t)(?:-(?!0\b)\w+|(?=\s|["\']))'
+    )
+    re_flashy_web_borders = re.compile(r"border-image\s*:\s*linear-gradient|ring-purple|ring-indigo|shadow-glow")
 
     re_css_font_size = re.compile(r"font-size\s*:\s*([0-9]+(?:\.[0-9]+)?(?:px|rem|em))", re.I)
     re_tw_text_size = re.compile(r"\btext-(xs|sm|base|lg|xl|[2-9]xl|\[[0-9]+(?:\.[0-9]+)?(?:px|rem)\])\b")
@@ -492,6 +602,7 @@ def audit_web_files(
     for p in files:
         rel = str(p.relative_to(root)).replace("\\", "/")
         is_brand_file = matches_any_glob(rel, brand_files)
+        is_chart_file = matches_any_glob(rel, chart_files)
         with open(p, "r", encoding="utf-8", errors="ignore") as f:
             lines = f.readlines()
 
@@ -508,6 +619,15 @@ def audit_web_files(
             for key, pat in re_checks.items():
                 if pat.search(s):
                     findings[key].append(f"{loc}: {s[:110]}")
+
+            if profile == "strict-flat":
+                if re_strict_web_borders.search(s):
+                    findings["no_borders"].append(f"{loc}: {s[:110]}")
+                if re_strict_web_dividers.search(s):
+                    findings["no_dividers"].append(f"{loc}: {s[:110]}")
+            else:
+                if re_flashy_web_borders.search(s):
+                    findings["no_borders"].append(f"{loc}: {s[:110]}")
 
             for m in re_css_font_size.finditer(s):
                 raw_sz = m.group(1)
@@ -545,14 +665,34 @@ def audit_web_files(
                     if norm_sz not in allowed_sizes and num_only not in allowed_sizes:
                         findings["max_4_type_scales"].append(f"{loc}: non-canonical size text-{tok}")
 
+            for m_op in re_low_contrast_css.finditer(s):
+                try:
+                    if float(m_op.group(1)) < 0.45:
+                        findings["no_low_contrast_text"].append(f"{loc}: low-contrast rgba alpha {m_op.group(1)}")
+                except ValueError:
+                    pass
+            for m_tw in re_low_contrast_tw.finditer(s):
+                try:
+                    if int(m_tw.group(1)) < 45:
+                        findings["no_low_contrast_text"].append(f"{loc}: low-contrast text-white/{m_tw.group(1)}")
+                except ValueError:
+                    pass
+
             if not is_brand_file:
                 for m in re_web_hex.finditer(s):
-                    hx = normalize_hex(m.group(1))
-                    observed_hex[hx] += 1
-                    hex_occurrences[hx].append(f"{loc}: hex #{hx}")
-                    if allowed_hex is not None and hx not in allowed_hex:
-                        findings["max_2_colors_3_shades"].append(f"{loc}: non-canonical hex #{hx}")
+                    _record_hex_match(
+                        normalize_hex(m.group(1)),
+                        loc,
+                        profile=profile,
+                        allowed_hex=allowed_hex,
+                        observed_hex=observed_hex,
+                        observed_chromatic_hex=observed_chromatic_hex,
+                        hex_occurrences=hex_occurrences,
+                        chromatic_hex_occurrences=chromatic_hex_occurrences,
+                        findings=findings,
+                    )
 
+            if not is_brand_file and not is_chart_file:
                 if re_svg_open.search(s):
                     in_svg = True
                     svg_start_line = line_no
@@ -560,7 +700,8 @@ def audit_web_files(
                 if in_svg:
                     svg_primitives += len(re_svg_primitive.findall(s))
                     if re_svg_close.search(s):
-                        if svg_primitives > 4:
+                        threshold = 4 if profile == "strict-flat" else 6
+                        if svg_primitives > threshold:
                             findings["no_complex_line_art"].append(
                                 f"{rel}:{svg_start_line}: inline <svg> with {svg_primitives} vector primitives"
                             )
@@ -572,14 +713,20 @@ def audit_web_files(
             if sz not in kept_sizes:
                 findings["max_4_type_scales"].extend(locs)
 
-    if allowed_hex is None and len(observed_hex) > max_hex_count:
-        kept_hex = {hx for hx, _ in observed_hex.most_common(max_hex_count)}
-        for hx, locs in hex_occurrences.items():
-            if hx not in kept_hex:
-                findings["max_2_colors_3_shades"].extend(locs)
+    _apply_hex_budget(
+        profile=profile,
+        allowed_hex=allowed_hex,
+        max_hex_count=max_hex_count,
+        observed_hex=observed_hex,
+        observed_chromatic_hex=observed_chromatic_hex,
+        hex_occurrences=hex_occurrences,
+        chromatic_hex_occurrences=chromatic_hex_occurrences,
+        findings=findings,
+    )
 
     return findings, {
         "files_scanned": len(files),
+        "profile": profile,
         "observed_font_sizes": dict(observed_sizes.most_common()),
         "observed_hex_colors": dict(observed_hex.most_common()),
     }
@@ -588,20 +735,21 @@ def audit_web_files(
 def _parse_csv(raw: Optional[str]) -> Optional[List[str]]:
     if raw is None:
         return None
-    items = [part.strip() for part in raw.split(",") if part.strip()]
-    return items
+    return [part.strip() for part in raw.split(",") if part.strip()]
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Audit UI sources against all 14 anti-slop rules.")
+    parser = argparse.ArgumentParser(description="Audit UI sources against anti-slop discipline.")
     parser.add_argument("target", type=Path, help="Path to Swift UI root or web project root")
     parser.add_argument("--config", type=Path, default=None, help="Path to .antislop.json config")
+    parser.add_argument("--profile", choices=["balanced", "strict-flat"], default=None)
     parser.add_argument("--mode", choices=["auto", "swift", "web"], default=None)
     parser.add_argument("--scope", choices=["ui", "all"], default=None)
     parser.add_argument("--ui-dirs", default=None, help="Comma-separated Swift UI folder prefixes")
     parser.add_argument("--allowed-sizes", default=None, help="Comma-separated canonical font sizes")
     parser.add_argument("--allowed-hex", default=None, help="Comma-separated allowed hex colors (6-char)")
     parser.add_argument("--brand-files", default=None, help="Comma-separated globs for brand logo/palette modules")
+    parser.add_argument("--chart-files", default=None, help="Comma-separated globs for quantitative chart/canvas modules")
     parser.add_argument("--chart-shapes", default=None, help="Comma-separated allowed SwiftUI chart Shape names")
     parser.add_argument("--strict", action="store_true", help="Exit 1 if any violations exist")
     parser.add_argument("--json", action="store_true", help="Output JSON report")
@@ -611,6 +759,7 @@ def main() -> int:
     target = args.target.resolve()
     config = load_config(target, args.config)
 
+    profile = args.profile or config.get("profile") or "balanced"
     mode = args.mode or config.get("mode") or "auto"
     if mode == "auto":
         has_swift = any(target.rglob("*.swift"))
@@ -654,6 +803,15 @@ def main() -> int:
     else:
         brand_files = set()
 
+    cli_charts = _parse_csv(args.chart_files)
+    cfg_charts = config.get("chart_files")
+    if cli_charts is not None:
+        chart_files: Set[str] = set(cli_charts)
+    elif isinstance(cfg_charts, list):
+        chart_files = {str(x) for x in cfg_charts}
+    else:
+        chart_files = set()
+
     raw_scopes = config.get("brand_color_scopes", {})
     brand_color_scopes: Dict[str, List[str]] = {}
     if isinstance(raw_scopes, dict):
@@ -676,11 +834,13 @@ def main() -> int:
     if mode == "swift":
         findings, meta = audit_swift_files(
             target,
+            profile=profile,
             ui_dirs=ui_dirs,
             allowed_sizes=allowed_sizes,
             allowed_hex=allowed_hex,
             brand_files=brand_files,
             brand_color_scopes=brand_color_scopes,
+            chart_files=chart_files,
             chart_shapes=chart_shapes,
             max_size_count=max_size_count,
             max_hex_count=max_hex_count,
@@ -689,9 +849,11 @@ def main() -> int:
     else:
         findings, meta = audit_web_files(
             target,
+            profile=profile,
             allowed_sizes=allowed_sizes,
             allowed_hex=allowed_hex,
             brand_files=brand_files,
+            chart_files=chart_files,
             max_size_count=max_size_count,
             max_hex_count=max_hex_count,
         )
@@ -703,6 +865,7 @@ def main() -> int:
         payload = {
             "target": str(target),
             "mode": mode,
+            "profile": profile,
             "total_violations": total,
             "counts": counts,
             "meta": meta,
@@ -714,7 +877,7 @@ def main() -> int:
         }
         print(json.dumps(payload, indent=2))
     else:
-        print(f"Anti-Slop Audit: {target} (mode={mode}, files={meta.get('files_scanned')})")
+        print(f"Anti-Slop Audit: {target} (mode={mode}, profile={profile}, files={meta.get('files_scanned')})")
         print(f"Total violations: {total}")
         for r in RULES_ORDER:
             c = counts[r]

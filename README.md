@@ -12,35 +12,40 @@ npx skills@latest add mcflyhq/skills --skill ai-anti-slop
 
 ## Included Skills
 
-* **[ai-anti-slop](./skills/ai-anti-slop/SKILL.md)**: Enforces strict anti-slop discipline across UI chrome (SwiftUI, AppKit, HTML/CSS, React/Next.js) while explicitly protecting authentic domain brand logos, data-visualization semantics, and layout legibility. Includes a configurable zero-dependency Python auditor ([`audit_anti_slop.py`](./skills/ai-anti-slop/scripts/audit_anti_slop.py)).
+* **[ai-anti-slop](./skills/ai-anti-slop/SKILL.md)**: Enforces calm typographic, palette, pill, and motion discipline across UI chrome (SwiftUI, AppKit, HTML/CSS, React/Next.js) while preserving architectural glassmorphism, structural column dividers, quiet `1px` card/input frames, precision data-visualization charts, authentic domain brand logos, and helpful UX copy. Includes a configurable zero-dependency Python auditor ([`audit_anti_slop.py`](./skills/ai-anti-slop/scripts/audit_anti_slop.py)).
 
 ## Why `ai-anti-slop`
 
-Naive "remove borders, extra colors, and custom drawing" prompts tend to wreck real software:
-* Removing `.strokeBorder` or outer outlines wipes out brand rings inside third-party logos.
-* Stripping non-palette hex codes replaces recognizable token, chain, and protocol marks with grey monograms.
-* Swapping semantic dark-mode text colors (`NSColor.labelColor`) for fixed light ink without setting `usesAdaptiveColorMappingForDarkAppearance = false` inverts typed text into illegible dark grey.
-* Deleting borders around unfilled progress tracks or unclipped scroll viewports leaves invisible tracks and half-sliced overflow rows.
+Brutalist "delete every border, divider, shadow, subtitle, and custom canvas" prompts tend to hollow out real software:
+* Removing glass elevation and `1px` structural hairlines flattens 3-column workspace layouts and turns dark-on-dark controls mushy.
+* Stripping `.strokeBorder` or brand hex codes erases inner logo rings and reduces recognizable token, chain, and protocol marks to grey squares.
+* Deleting short explanatory copy under onboarding choices and settings cards leaves users guessing what controls actually do.
 
-`ai-anti-slop` separates **UI Chrome** (strictly `4` type scales, Regular/Bold only, `3` neutral shades + `2` chromatic colors, zero pills, borders, dividers, animations, Inter/Geist/Instrument Serif/monospace, micro fluff copy, or em-dashes) from **Data Visualization** and **Brand Asset Modules** so you strip generic chrome without breaking visual craft.
+`ai-anti-slop` ships with a **`balanced` profile (default)** and an optional **`strict-flat` profile** across **16 automated checks**:
+* **Always strips real slop**: Inter, Instrument Serif, Geist, monospace UI fonts, em-dashes (`U+2014`), `Capsule()`/rainbow pill soup, neon gradient borders, gratuitous animations, >2 font weights (`Regular` / `Bold`), >4 type scales / `<12pt` captions, rainbow UI chrome (>2 chromatic colors + 3 neutral shades), filler meta-copy ("Hover to inspect"), and sub-`0.45` dark-mode low-contrast ink.
+* **Enforces V3 precision craft**: Milled specular `1px` top-lit rims, 4-step concentric corner radii (`6/8/12/14`), semantic red reserved strictly for losses/gaps/errors, 3-tier header ceilings, hairline-divided ledger containers, authentic brand logos, and useful explanatory UX copy.
 
 ## Running the Auditor
 
-Scan a SwiftUI/AppKit or Web UI tree directly:
-
 ```bash
+# Default balanced profile
 python3 skills/ai-anti-slop/scripts/audit_anti_slop.py path/to/ui --strict
+
+# Optional brutalist zero-border/zero-divider profile
+python3 skills/ai-anti-slop/scripts/audit_anti_slop.py path/to/ui --profile strict-flat --strict
 ```
 
-Use an optional `.antislop.json` in your UI root (or `--config`) to declare project palette tokens, isolated brand-asset modules, scoped helpers, and quantitative chart `Shape` primitives:
+Use an optional `.antislop.json` in your UI root (or `--config`) to declare project palette tokens, isolated brand-asset modules, scoped helpers, chart `Canvas` files, and quantitative `Shape` primitives:
 
 ```json
 {
-  "allowed_hex": ["09090B", "161619", "F2F2F4", "4EBE96", "F05D72"],
+  "profile": "balanced",
+  "allowed_hex": ["000000", "0C0C0C", "F2F2F4", "4EBE96", "F05D72"],
   "brand_files": ["**/BrandIcons.swift", "**/LogoCatalog.tsx"],
   "brand_color_scopes": {
     "**/ChainGrid.swift": ["struct ChainGridIcon"]
   },
+  "chart_files": ["**/TimelineCanvasView.swift"],
   "chart_shapes": ["DiagonalStripeShape", "VerticalStripeShape"]
 }
 ```
